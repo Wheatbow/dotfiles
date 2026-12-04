@@ -1,0 +1,21 @@
+{
+  "lastChangelogVersion": "1.8.0",
+  "theme": "dark",
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash",
+  "defaultProjectTrust": "ask",
+  "tuiMode": "fullscreen",
+  "enabledModels": [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/hy4",
+    "opencode-go/glm-5.3-flash",
+    "opencode-go/hy4-flash",
+    "opencode-go/glm-5.3"
+  ],
+  "packages": [
+    "npm:pi-system-prompt"
+  ],
+  "enableInstallTelemetry": false,
+  "defaultThinkingLevel": "high",
+  "hideThinkingBlock": false
+}

@@ -1,0 +1,19 @@
+# Credentials — never commit
+auth.json*
+mcp-auth.json
+
+# Session transcripts
+sessions/
+
+# Generated model store, rebuilt on every refresh
+models-store.json*
+
+# mcp.json holds a live GitHub PAT in the github server's Authorization
+# header. Committable once that becomes "Bearer ${GITHUB_TOKEN}".
+mcp.json
+
+# Per-machine project trust decisions; re-established interactively after a restore
+trust.json
+
+# Agent/editor backups
+*.bak-*
