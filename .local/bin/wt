@@ -1,0 +1,385 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# wt - a git worktree per task, for agent work you sign before landing.
+#
+#   wt <name> [base]              create .worktrees/<name> on agent/<name> from
+#                                 <base> (default: main), or re-enter it
+#   wt --merge <name> [--abort]   sign the branch, then fast-forward it into the
+#                                 branch checked out in the main checkout;
+#                                 re-running resumes a stopped rebase
+#   wt --delete <name> [--force]  remove the worktree and keep the branch
+#                                 (refuses uncommitted work unless --force)
+#
+# Signing is disabled in the worktree, so an agent commits there without a key.
+# Commits made from a Pi session get an `Assisted-by: Pi:<model>` trailer from a
+# prepare-commit-msg hook; --merge refuses to land a commit that lacks one.
+#
+# --merge rewrites the branch onto the target with your key and hooks disabled,
+# so only parents and signatures can change: range-diff must agree, and you must
+# read the diff and answer y. A rebase resumed after a conflict is expected to
+# differ, so it shows the changes and asks again. Prompts need a terminal.
+#
+# --abort discards a stopped rebase. The pre-rewrite tip stays in
+# refs/wt-backup/<name>, and the branch always outlives the worktree.
+
+set -euo pipefail
+
+die() { printf 'wt: %s\n' "$*" >&2; exit 1; }
+
+mode=enter
+case ${1:-} in
+  --merge) mode=merge; shift ;;
+  --delete) mode=delete; shift ;;
+  -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 0 ;;
+esac
+
+[ $# -ge 1 ] || die "usage: wt <name> [base-branch] | wt --merge <name> [--abort] | wt --delete <name> [--force]"
+name=$1; shift
+case $name in
+  */*|*' '*) die "name must not contain '/' or spaces" ;;
+  --*) die "unexpected option: $name" ;;
+esac
+
+abort=0; force=0; base=""
+if [ "$mode" = merge ]; then
+  for a in "$@"; do
+    case $a in
+      --abort) abort=1 ;;
+      *) die "unknown option: $a" ;;
+    esac
+  done
+elif [ "$mode" = delete ]; then
+  for a in "$@"; do
+    case $a in
+      --force) force=1 ;;
+      *) die "unknown option: $a" ;;
+    esac
+  done
+else
+  base=${1:-}
+fi
+
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+  || die "not inside a git repository"
+mainroot=$(cd "$(dirname "$common")" && pwd -P)
+branch="agent/$name"
+dir="$mainroot/.worktrees/$name"
+
+# Our prepare-commit-msg hook and the per-worktree hooksPath that selects it;
+# chained to the repo's hooks and refreshed in place while it carries our marker.
+setup_hook() {  # $1 = 1 to stay quiet about keeping a foreign hook
+  local hooks="$mainroot/.worktrees/.githooks" prev
+  mkdir -p "$hooks"
+  if [ ! -f "$hooks/prepare-commit-msg" ] || grep -qx '# managed by wt' "$hooks/prepare-commit-msg"; then
+    cat > "$hooks/prepare-commit-msg" <<'HOOK'
+#!/bin/sh
+# managed by wt
+[ -n "${PI_SESSION_ID:-}" ] || exit 0
+case "$(git rev-parse --abbrev-ref HEAD)" in agent/*) ;; *) exit 0 ;; esac
+base=$(git config --get wt.baseHooksPath || true)
+self=$(cd "$(dirname "$0")" && pwd -P)
+if [ -n "$base" ] && [ -x "$base/prepare-commit-msg" ] && [ "$base" != "$self" ]; then
+  "$base/prepare-commit-msg" "$@" || exit $?
+fi
+git interpret-trailers --in-place --if-exists replace --trailer "Assisted-by: Pi:${PI_MODEL:-unknown}" "$1"
+HOOK
+    chmod +x "$hooks/prepare-commit-msg"
+  elif [ "${1:-0}" != 1 ]; then
+    printf 'wt: keeping the existing prepare-commit-msg hook (not managed by wt)\n'
+  fi
+  prev=$(git -C "$mainroot" config --get core.hooksPath || true)
+  if [ -n "$prev" ]; then
+    case $prev in /*) ;; *) prev="$mainroot/$prev" ;; esac
+  else
+    prev="$common/hooks"
+  fi
+  git -C "$dir" config --worktree wt.baseHooksPath "$prev"
+  git -C "$dir" config --worktree core.hooksPath "$hooks"
+}
+
+# ---------------------------------------------------------------- --merge ----
+
+if [ "$mode" = merge ]; then
+  [ -e "$dir/.git" ] || die "no worktree at .worktrees/$name; create it with: wt $name"
+  here=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  [ "$here" = "$common" ] || die "$dir belongs to another repository; refusing to touch it"
+
+  state_merge=$(git -C "$dir" rev-parse --git-path rebase-merge 2>/dev/null || true)
+  state_apply=$(git -C "$dir" rev-parse --git-path rebase-apply 2>/dev/null || true)
+  case $state_merge in ""|/*) ;; *) state_merge=$dir/$state_merge ;; esac
+  case $state_apply in ""|/*) ;; *) state_apply=$dir/$state_apply ;; esac
+  in_rebase=0
+  [ -n "$state_merge" ] && [ -d "$state_merge" ] && in_rebase=1
+  [ -n "$state_apply" ] && [ -d "$state_apply" ] && in_rebase=1
+
+  # During a rebase HEAD is detached; the branch being rebased is in head-name.
+  rebase_head() {
+    local f
+    for f in "$state_merge/head-name" "$state_apply/head-name"; do
+      if [ -f "$f" ]; then sed 's|^refs/heads/||' "$f"; return 0; fi
+    done
+    return 1
+  }
+
+  if [ "$abort" = 1 ]; then
+    [ "$in_rebase" = 1 ] || die "no rebase in progress in $dir"
+    who=$(rebase_head || echo HEAD)
+    git -C "$dir" rebase --abort
+    printf 'wt: aborted; %s restored to %s\n' "$who" "$(git -C "$dir" rev-parse --short HEAD)"
+    exit 0
+  fi
+
+  target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+  [ -n "$target" ] || die "the main checkout ($mainroot) is on a detached HEAD; check out the branch to land into"
+  case $target in agent/*) die "refusing to merge into an agent branch ($target)" ;; esac
+
+  cur=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
+  if [ -z "$cur" ] && [ "$in_rebase" = 1 ]; then cur=$(rebase_head || true); fi
+  [ -n "$cur" ] || die "$dir is on a detached HEAD; check out an agent branch there"
+  case $cur in agent/*) : ;; *) die "$dir is on '$cur', not an agent branch" ;; esac
+
+  printf 'wt: %s -> %s  (%s)\n' "$cur" "$target" "$dir"
+
+  # A rebase that is already in progress means a conflict stopped it earlier.
+  conflicted=$in_rebase
+
+  # The hook stamps each agent commit with the model that made it. A missing
+  # trailer means hooks were disabled, or the commit was made outside a session.
+  check_trailers() {
+    local d=$1 range=$2 onto=$3 c tv missing=""
+    for c in $(git -C "$d" rev-list "$range"); do
+      tv=$(git -C "$d" log -1 --format='%(trailers:key=Assisted-by,valueonly)' "$c" 2>/dev/null || true)
+      [ -n "$tv" ] || missing="$missing $(git -C "$d" rev-parse --short "$c")"
+    done
+    [ -z "$missing" ] && return 0
+    printf 'wt: commits with no Assisted-by: trailer:%s\n' "$missing" >&2
+    printf 'wt: the commit hook was disabled for them, or they were made\n' >&2
+    printf 'wt: outside a Pi session (e.g. by hand in this worktree).\n' >&2
+    printf 'wt: add the trailer, then rerun this command:\n' >&2
+    printf "    git -C %q rebase -q --exec 'git commit --amend --no-edit --trailer \"Assisted-by: Pi:<model>\"' %q\n" \
+      "$d" "$onto" >&2
+    return 1
+  }
+
+  if [ "$in_rebase" = 1 ]; then
+    onto=$(cat "$state_merge/onto" 2>/dev/null || true)
+    [ -n "$onto" ] && printf 'wt: resuming rebase onto %s\n' "${onto:0:10}"
+    unresolved=$(git -C "$dir" diff --name-only --diff-filter=U 2>/dev/null || true)
+    if [ -n "$unresolved" ]; then
+      printf 'wt: unresolved conflicts in %s:\n' "$dir"
+      printf '  %s\n' $unresolved
+      printf 'wt: resolve, git add them, then rerun: wt --merge %s\n' "$name"
+      printf 'wt: to give up: wt --merge %s --abort\n' "$name"
+      exit 1
+    fi
+    resolution=$(git -C "$dir" diff --cached --stat 2>/dev/null || true)
+    [ -z "$resolution" ] || printf 'wt: resolution being applied:\n%s\n' "$resolution"
+    # Hooks off during the sweep: it must only change parents and signatures.
+    if ! GIT_EDITOR=true git -C "$dir" -c core.hooksPath= rebase --continue; then
+      unresolved=$(git -C "$dir" diff --name-only --diff-filter=U 2>/dev/null || true)
+      printf 'wt: rebase stopped again in %s\n' "$dir"
+      [ -z "$unresolved" ] || printf '  unresolved: %s\n' $unresolved
+      printf 'wt: resolve, git add them, then rerun: wt --merge %s\n' "$name"
+      exit 1
+    fi
+    check_trailers "$dir" "$target..$cur" "$target" || exit 1
+  else
+    dirty=$(git -C "$dir" status --porcelain 2>/dev/null || true)
+    [ -z "$dirty" ] || die "$dir has uncommitted changes; commit or discard them first"
+
+    check_trailers "$dir" "$target..$cur" "$target" || exit 1
+
+    oldtip=$(git -C "$dir" rev-parse "$cur")
+    git -C "$mainroot" update-ref "refs/wt-backup/$name" "$oldtip"
+    printf 'wt: backup of %s at refs/wt-backup/%s\n' "${oldtip:0:10}" "$name"
+
+    # --- the human pass ---
+    printf '\nwt: commits to sign:\n'
+    git -C "$dir" log --format='  %h %s' "$target..$cur"
+    printf '\nwt: diffstat (%s...%s):\n' "$target" "$cur"
+    git -C "$dir" diff --stat "$target...$cur" | sed 's/^/  /'
+    [ -t 0 ] || die "not a terminal: this command shows what it will sign and asks first"
+    while :; do
+      printf '\n[v]iew full diff  [y]es sign and merge  [n]o  > '
+      read -r answer || die "no input"
+      case $answer in
+        v|V) git --no-pager -C "$dir" diff "$target...$cur" | ${PAGER:-less -R} ;;
+        y|Y) break ;;
+        n|N) printf 'wt: nothing signed, branch untouched\n'; exit 1 ;;
+      esac
+    done
+
+    # Hooks off during the sweep: it must only change parents and signatures.
+    if ! git -C "$dir" -c core.hooksPath= rebase -S --force-rebase "$target"; then
+      unresolved=$(git -C "$dir" diff --name-only --diff-filter=U 2>/dev/null || true)
+      if [ -n "$unresolved" ]; then
+        printf 'wt: conflicts in %s:\n' "$dir"
+        printf '  %s\n' $unresolved
+        printf 'wt: resolve, git add them, then rerun: wt --merge %s\n' "$name"
+        printf 'wt: to give up: wt --merge %s --abort\n' "$name"
+        exit 1
+      fi
+      die "rebase failed; inspect $dir"
+    fi
+  fi
+
+  # --- mechanical pass: did signing change the series? ---
+  backup=$(git -C "$mainroot" rev-parse --verify -q "refs/wt-backup/$name" || true)
+  if [ -n "$backup" ]; then
+    oldbase=$(git -C "$mainroot" merge-base "$backup" "$target" 2>/dev/null || true)
+    if [ -n "$oldbase" ] && [ "$oldbase" != "$backup" ]; then
+      diffout=$(git --no-pager -C "$mainroot" range-diff "$oldbase..$backup" "$target..$cur" 2>&1 || true)
+      changed=0
+      if printf '%s\n' "$diffout" | grep -qE '(^[0-9]+: .* [!<>] )|(^-: )'; then changed=1; fi
+      if [ "$changed" = 1 ]; then
+        if [ "$conflicted" = 0 ]; then
+          printf 'wt: the rebase changed the series even though it hit no conflict:\n\n%s\n\n' "$diffout"
+          printf 'wt: refusing to sign. Inspect it; wildcard discard: wt --merge %s --abort\n' "$name"
+          exit 1
+        fi
+        printf '\nwt: conflict resolutions changed the series (expected):\n\n%s\n\n' "$diffout"
+        [ -t 0 ] || die "not a terminal: this command shows what it will sign and asks first"
+        while :; do
+          printf 'merge these signed commits anyway? [y]es  [n]o  > '
+          read -r answer || die "no input"
+          case $answer in
+            y|Y) break ;;
+            n|N) printf 'wt: not merged; signed commits kept on %s\n' "$cur"; exit 1 ;;
+          esac
+        done
+      else
+        printf 'wt: range-diff clean, only signatures changed\n'
+      fi
+    fi
+  fi
+
+  if [ "$(git -C "$mainroot" rev-list --count "$target..$cur")" = 0 ]; then
+    printf 'wt: nothing to land, %s has no commits beyond %s\n' "$cur" "$target"
+    exit 0
+  fi
+
+  # --- the merge: atomic, no message, no commit ---
+  if ! git -C "$mainroot" merge --ff-only "$cur"; then
+    printf 'wt: ff-merge refused; the signed series is intact on %s\n' "$cur"
+    printf 'wt: fix the main checkout and rerun, or merge by hand:\n'
+    printf '  git -C %q merge --ff-only %q\n' "$mainroot" "$cur"
+    exit 1
+  fi
+
+  printf 'wt: landed %s into %s\n' "$cur" "$target"
+  printf 'wt: cleanup when done: git worktree remove .worktrees/%s && git branch -d %s\n' "$name" "$cur"
+  printf 'wt: pre-rewrite tip kept at refs/wt-backup/%s\n' "$name"
+  exit 0
+fi
+
+# --------------------------------------------------------------- --delete ---
+
+if [ "$mode" = delete ]; then
+  [ -e "$dir/.git" ] || die "no worktree at .worktrees/$name"
+  here=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  [ "$here" = "$common" ] || die "$dir belongs to another repository; refusing to touch it"
+
+  sm=$(git -C "$dir" rev-parse --git-path rebase-merge 2>/dev/null || true)
+  sa=$(git -C "$dir" rev-parse --git-path rebase-apply 2>/dev/null || true)
+  case $sm in ""|/*) ;; *) sm=$dir/$sm ;; esac
+  case $sa in ""|/*) ;; *) sa=$dir/$sa ;; esac
+  if { [ -n "$sm" ] && [ -d "$sm" ]; } || { [ -n "$sa" ] && [ -d "$sa" ]; }; then
+    die "a rebase is in progress in $dir; run: wt --merge $name --abort"
+  fi
+
+  cur=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
+  dirty=$(git -C "$dir" status --porcelain 2>/dev/null || true)
+
+  if [ -n "$dirty" ]; then
+    if [ "$force" = 0 ]; then
+      printf 'wt: %s has uncommitted or untracked files:\n' "$dir"
+      printf '%s\n' "$dirty" | while IFS= read -r line; do printf '  %s\n' "$line"; done
+      die "refusing to delete; commit them, or rerun with --force to discard"
+    fi
+    printf 'wt: --force, discarding uncommitted work in %s\n' "$dir"
+    git -C "$mainroot" worktree remove --force "$dir" || die "could not remove $dir (see above)"
+  else
+    git -C "$mainroot" worktree remove "$dir" || die "could not remove $dir (see above)"
+  fi
+
+  rmdir "$mainroot/.worktrees" 2>/dev/null || true
+  printf 'wt: deleted %s\n' "$dir"
+
+  backup=$(git -C "$mainroot" rev-parse --verify -q "refs/wt-backup/$name" || true)
+  if [ -n "$cur" ]; then
+    target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+    if [ -n "$target" ] && git -C "$mainroot" merge-base --is-ancestor "$cur" "$target" 2>/dev/null; then
+      printf 'wt: %s is fully merged into %s; remove it with: git branch -d %s\n' "$cur" "$target" "$cur"
+    else
+      printf 'wt: branch %s kept (not merged); inspect: git log --oneline %s\n' "$cur" "$cur"
+    fi
+  else
+    printf 'wt: it was on a detached HEAD; no branch removed\n'
+  fi
+  [ -z "$backup" ] || printf 'wt: backup ref refs/wt-backup/%s still at %s (drop with: git update-ref -d refs/wt-backup/%s)\n' \
+    "$name" "${backup:0:10}" "$name"
+  exit 0
+fi
+
+# --------------------------------------------------------- create or enter ---
+
+if [ -d "$dir" ]; then
+  [ -e "$dir/.git" ] \
+    || die "$dir exists but is not a git worktree; remove it first"
+  here=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  [ "$here" = "$common" ] \
+    || die "$dir belongs to another repository (${here:-unknown}); refusing to enter"
+  [ -z "$base" ] || printf 'wt: using base %s\n' "$base"
+  printf 'wt: re-entering %s\n' "$dir"
+  # Refresh our hook when this worktree is still wired to it; never touch a
+  # setup someone else changed.
+  if [ "$(git -C "$dir" config --get core.hooksPath || true)" = "$mainroot/.worktrees/.githooks" ]; then
+    setup_hook 1
+  fi
+else
+  base=${base:-main}
+  # Commits there will carry this identity; fail before creating anything.
+  id_name=$(git -C "$mainroot" config user.name || true)
+  id_email=$(git -C "$mainroot" config user.email || true)
+  [ -n "$id_name" ] || die "user.name is not set in $mainroot; the agent's commits need an identity"
+  [ -n "$id_email" ] || die "user.email is not set in $mainroot; the agent's commits need an identity"
+
+  # Keep the worktree out of status (personal exclude, not the tracked .gitignore).
+  mkdir -p "$common/info"
+  grep -qxF '.worktrees/' "$common/info/exclude" 2>/dev/null \
+    || printf '.worktrees/\n' >> "$common/info/exclude"
+
+  # Repository-scoped by design: git does not honour this from the global config.
+  git -C "$mainroot" config extensions.worktreeConfig true
+
+  mkdir -p "$mainroot/.worktrees"
+  if git -C "$mainroot" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$mainroot" worktree add -q "$dir" "$branch"
+    printf 'wt: reusing existing branch %s\n' "$branch"
+  else
+    git -C "$mainroot" worktree add -q "$dir" -b "$branch" "$base" \
+      || die "could not create worktree from '$base'"
+  fi
+
+  git -C "$dir" config --worktree commit.gpgsign false
+  git -C "$dir" config --worktree wt.base "$base"
+
+  # Provenance trailer: only from a Pi session, only on agent branches, and
+  # replaced rather than stacked if one is already there. Project hooks run first.
+  setup_hook
+  [ -f "$dir/.gitmodules" ] && git -C "$dir" submodule update --init --recursive
+
+  printf 'wt: created %s\n' "$dir"
+  printf 'wt: identity %s <%s>\n' "$id_name" "$id_email"
+fi
+
+cur=$(git -C "$dir" branch --show-current || true)
+signing=$(git -C "$dir" config --get commit.gpgsign || echo "unset")
+printf 'wt: branch %s, commit.signing %s\n' "${cur:-detached HEAD}" "$signing"
+printf 'wt: landing it is one command: wt --merge %s\n' "$name"
+
+# Sessions started from here get the worktree rules appended to their system
+# prompt by the wt-task extension; it keys off this variable and checks cwd.
+export WT_TASK="$name"
+
+cd "$dir"
+exec "${SHELL:-bash}"
