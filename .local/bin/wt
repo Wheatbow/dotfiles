@@ -8,6 +8,8 @@
 #                                 re-running resumes a stopped rebase
 #   wt --delete <name> [--force]  remove the worktree and keep the branch
 #                                 (refuses uncommitted work unless --force)
+#   wt --list                     show the worktrees: branch, position vs the
+#                                 target, dirty count, rebase state
 #
 # Signing is disabled in the worktree, so an agent commits there without a key.
 # Commits made from a Pi session get an `Assisted-by: Pi:<model>` trailer from a
@@ -27,40 +29,132 @@ die() { printf 'wt: %s\n' "$*" >&2; exit 1; }
 
 mode=enter
 case ${1:-} in
+  --list) mode=list; shift ;;
   --merge) mode=merge; shift ;;
   --delete) mode=delete; shift ;;
   -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 0 ;;
 esac
 
-[ $# -ge 1 ] || die "usage: wt <name> [base-branch] | wt --merge <name> [--abort] | wt --delete <name> [--force]"
-name=$1; shift
-case $name in
-  */*|*' '*) die "name must not contain '/' or spaces" ;;
-  --*) die "unexpected option: $name" ;;
-esac
+if [ "$mode" = list ] && [ $# -gt 0 ]; then
+  die "usage: wt --list"
+fi
 
-abort=0; force=0; base=""
-if [ "$mode" = merge ]; then
-  for a in "$@"; do
-    case $a in
-      --abort) abort=1 ;;
-      *) die "unknown option: $a" ;;
-    esac
-  done
-elif [ "$mode" = delete ]; then
-  for a in "$@"; do
-    case $a in
-      --force) force=1 ;;
-      *) die "unknown option: $a" ;;
-    esac
-  done
-else
-  base=${1:-}
+if [ "$mode" != list ]; then
+  [ $# -ge 1 ] || die "usage: wt <name> [base] | wt --list | wt --merge <name> [--abort] | wt --delete <name> [--force]"
+  name=$1; shift
+  case $name in
+    */*|*' '*) die "name must not contain '/' or spaces" ;;
+    --*) die "unexpected option: $name" ;;
+  esac
+
+  abort=0; force=0; base=""
+  if [ "$mode" = merge ]; then
+    for a in "$@"; do
+      case $a in
+        --abort) abort=1 ;;
+        *) die "unknown option: $a" ;;
+      esac
+    done
+  elif [ "$mode" = delete ]; then
+    for a in "$@"; do
+      case $a in
+        --force) force=1 ;;
+        *) die "unknown option: $a" ;;
+      esac
+    done
+  else
+    base=${1:-}
+  fi
 fi
 
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
   || die "not inside a git repository"
 mainroot=$(cd "$(dirname "$common")" && pwd -P)
+
+# ----------------------------------------------------------------- --list ---
+
+if [ "$mode" = list ]; then
+  target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+  rows=(); others=0
+  wpath=""; wbranch=""; wstate=""
+  flush_row() {
+    [ -n "$wpath" ] || return 0
+    case $wpath in
+      "$mainroot") wpath=""; return 0 ;;
+      "$mainroot/.worktrees/"*) ;;
+      *) others=$((others + 1)); wpath=""; return 0 ;;
+    esac
+    local name=${wpath#"$mainroot/.worktrees/"} vs state sm
+    if [ "$wstate" = missing ]; then
+      rows+=("$name|${wbranch:-?}|-|missing")
+      wpath=""; return 0
+    fi
+
+    # During a rebase HEAD is detached; rebase-merge/head-name still names it.
+    sm=$(git -C "$wpath" rev-parse --git-path rebase-merge 2>/dev/null || true)
+    case $sm in ""|/*) ;; *) sm=$wpath/$sm ;; esac
+
+    if [ -d "$sm" ]; then
+      state=rebase
+      [ -f "$sm/head-name" ] && wbranch=$(sed 's|^refs/heads/||' "$sm/head-name")
+      vs="-"
+    elif [ "$wbranch" = detached ] || [ -z "$wbranch" ]; then
+      vs="detached"; state=clean
+    else
+      local counts behind ahead
+      counts=$(git -C "$wpath" rev-list --left-right --count "${target:-HEAD}...$wbranch" 2>/dev/null || echo "0 0")
+      behind=${counts%%[[:space:]]*}; ahead=${counts##*[[:space:]]}
+      case "$ahead" in ""|*[!0-9]*) ahead=0 ;; esac
+      case "$behind" in ""|*[!0-9]*) behind=0 ;; esac
+      if [ "$ahead" = 0 ] && [ "$behind" = 0 ]; then vs="=";
+      elif [ "$behind" = 0 ]; then vs="+$ahead";
+      elif [ "$ahead" = 0 ]; then vs="-$behind";
+      else vs="+$ahead-$behind"; fi
+    fi
+    state=clean
+    local dirty
+    dirty=$(git -C "$wpath" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    [ "${dirty:-0}" = 0 ] || state="$dirty dirty"
+    [ "$wstate" = locked ] && state=locked
+    if [ -e "$wpath/.git" ] && git -C "$wpath" rev-parse -q --verify REBASE_HEAD >/dev/null 2>&1; then
+      state=rebase
+    fi
+    rows+=("$name|${wbranch:-?}|$vs|$state")
+    wpath=""
+  }
+  while IFS= read -r line; do
+    case $line in
+      "worktree "*)   flush_row; wpath=${line#worktree }; wbranch=""; wstate="" ;;
+      "branch "*)     wbranch=${line#branch }; wbranch=${wbranch#refs/heads/} ;;
+      detached)        wbranch=detached ;;
+      locked*)         wstate=locked ;;
+      prunable*)       wstate=missing ;;
+    esac
+  done < <(git -C "$mainroot" worktree list --porcelain)
+  flush_row
+
+  printf 'wt: %s\n' "$mainroot"
+  printf 'wt: target %s\n' "${target:-detached HEAD}"
+  printf 'wt: vs = level with target, +n ahead, -n behind, +a-b both\n\n'
+  if [ ${#rows[@]} -eq 0 ]; then
+    printf '  no worktrees; create one with: wt <name>\n'
+  else
+    nw=4
+    mapfile -t srt < <(printf '%s\n' "${rows[@]}" | LC_ALL=C sort)
+    for row in "${srt[@]}"; do
+      IFS='|' read -r n b v s <<< "$row"
+      [ ${#n} -gt "$nw" ] && nw=${#n}
+    done
+    printf '  %-*s  %-24s  %-7s  %s\n' "$nw" name branch vs state
+    for row in "${srt[@]}"; do
+      IFS='|' read -r n b v s <<< "$row"
+      printf '  %-*s  %-24s  %-7s  %s\n' "$nw" "$n" "${b:0:24}" "$v" "$s"
+    done
+  fi
+  [ "$others" = 0 ] || printf '\n  (%s other worktree(s) outside .worktrees: git worktree list)\n' "$others"
+  exit 0
+fi
+
 branch="agent/$name"
 dir="$mainroot/.worktrees/$name"
 
