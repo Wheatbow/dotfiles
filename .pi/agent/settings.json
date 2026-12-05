@@ -5,6 +5,7 @@
   "defaultModel": "deepseek-v4.1-flash",
   "defaultProjectTrust": "ask",
   "tuiMode": "fullscreen",
+  "fullscreenExitOutput": "resume-hint",
   "enabledModels": [
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/hy4",
