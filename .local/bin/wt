@@ -20,6 +20,10 @@
 # read the diff and answer y. A rebase resumed after a conflict is expected to
 # differ, so it shows the changes and asks again. Prompts need a terminal.
 #
+# An ssh signing key is unlocked once into a throwaway agent for the duration of
+# the command, so re-signing the series asks for the passphrase once, not once
+# per commit. The agent dies with the command; nothing keeps running afterwards.
+#
 # --abort discards a stopped rebase. The pre-rewrite tip stays in
 # refs/wt-backup/<name>, and the branch always outlives the worktree.
 
@@ -234,6 +238,50 @@ cmd_list() {
 	[ "$others" = 0 ] || printf '\n  (%s other worktree(s) outside .worktrees: git worktree list)\n' "$others"
 }
 
+# ssh-signing has no passphrase cache of its own: only an agent caches. --merge
+# re-signs every commit, so a file-based key would prompt once per commit. Give
+# the rebase a throwaway agent (one prompt, gone when this command exits, so no
+# agent is left running). A gpg key needs nothing: gpg-agent already caches. A
+# key already loaded in the caller's agent is used as-is, with no extra prompt.
+agent_cleanup() {
+	[ -z "${wt_agent_pid:-}" ] || kill "$wt_agent_pid" 2>/dev/null || true
+	[ -z "${wt_agent_dir:-}" ] || rm -rf "$wt_agent_dir"
+}
+
+signing_agent() { # $1 worktree whose config supplies the signing key
+	local key pub priv blob
+
+	[ "$(git -C "$1" config --get gpg.format || true)" = ssh ] || return 0
+	key=$(git -C "$1" config --get user.signingkey || true)
+	# key:: is a literal key; there is no file to hand to ssh-add.
+	case $key in "" | key::*) return 0 ;; esac
+	case $key in /*) ;; *) key=$1/$key ;; esac
+	case $key in
+		*.pub) pub=$key priv=${key%.pub} ;;
+		*) priv=$key pub=$key.pub ;;
+	esac
+	[ -f "$priv" ] && [ -f "$pub" ] || return 0
+	blob=$(awk 'NR == 1 { print $2 }' "$pub" 2>/dev/null || true)
+	[ -n "$blob" ] || return 0
+
+	# Already in the agent the caller is using: nothing to unlock.
+	if ssh-add -L 2>/dev/null | awk -v k="$blob" '$2 == k { found = 1 } END { exit !found }'; then
+		return 0
+	fi
+
+	wt_agent_dir=$(mktemp -d "${TMPDIR:-/tmp}/wt-agent.XXXXXX") \
+		|| die "could not create a directory for the temporary ssh-agent"
+	eval "$(ssh-agent -a "$wt_agent_dir/agent.sock" -s)" >/dev/null \
+		|| { agent_cleanup; die "could not start a temporary ssh-agent"; }
+	wt_agent_pid=$SSH_AGENT_PID
+	trap agent_cleanup EXIT
+	trap 'agent_cleanup; exit 130' INT
+	trap 'agent_cleanup; exit 143' TERM
+
+	printf 'wt: unlocking %s once for this merge (temporary agent)\n' "$priv" >&2
+	ssh-add "$priv" || { agent_cleanup; die "could not load $priv into the temporary agent"; }
+}
+
 # ----------------------------------------------------------------- --merge ---
 
 cmd_merge() {
@@ -277,6 +325,7 @@ cmd_merge() {
 		resolution=$(git -C "$dir" diff --cached --stat 2>/dev/null || true)
 		[ -z "$resolution" ] || printf 'wt: resolution being applied:\n%s\n' "$resolution"
 		# Hooks off during the sweep: it must only change parents and signatures.
+		signing_agent "$dir"
 		if ! GIT_EDITOR=true git -C "$dir" -c core.hooksPath= rebase --continue; then
 			show_conflicts "$dir" "$name"
 			exit 1
@@ -294,6 +343,7 @@ cmd_merge() {
 
 		review "$dir" "$target" "$cur"
 
+		signing_agent "$dir"
 		if ! git -C "$dir" -c core.hooksPath= rebase -S --force-rebase "$target"; then
 			if [ -n "$(git -C "$dir" diff --name-only --diff-filter=U 2>/dev/null)" ]; then
 				show_conflicts "$dir" "$name"
