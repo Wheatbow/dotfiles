@@ -1,35 +1,19 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# wt - a git worktree per task, for agent work you sign before landing.
+# wt - a git worktree per task.
 #
-#   wt <name> [base]              create .worktrees/<name> on agent/<name> from
-#                                 <base> (default: main), or re-enter it
-#   wt --merge <name> [--abort]   sign the branch, then fast-forward it into the
-#                                 branch checked out in the main checkout;
-#                                 re-running resumes a stopped rebase
-#   wt --delete <name> [--force]  remove the worktree and keep the branch
-#                                 (refuses uncommitted work unless --force)
-#   wt --list                     show the worktrees: branch, position vs the
-#                                 target, dirty count, rebase state
-#
-# Signing is disabled in the worktree, so an agent commits there without a key.
-# Commits made from a Pi session get an `Assisted-by: Pi:<model>` trailer from a
-# prepare-commit-msg hook; --merge refuses to land a commit that lacks one.
-#
-# --merge rewrites the branch onto the target with your key and hooks disabled,
-# so only parents and signatures can change: range-diff must agree, and you must
-# read the diff and answer y. A rebase resumed after a conflict is expected to
-# differ, so it shows the changes and asks again. Prompts need a terminal.
-#
-# An ssh signing key is unlocked once into a throwaway agent for the duration of
-# the command, so re-signing the series asks for the passphrase once, not once
-# per commit. The agent dies with the command; nothing keeps running afterwards.
-#
-# --abort discards a stopped rebase. The pre-rewrite tip stays in
-# refs/wt-backup/<name>, and the branch always outlives the worktree.
+#   wt <name> [base]              create or re-enter .worktrees/<name> on
+#                                 agent/<name> from <base> (default: main)
+#   wt --list                     list worktrees (default with no arguments)
+#   wt --merge <name> [--abort]   rebase, sign, and land agent/<name>;
+#                                 --abort discards a stopped rebase
+#   wt --delete <name> [--all] [--force]  remove the worktree, keeping its branch
+#                                 (--all also deletes branch and backup;
+#                                 --force discards uncommitted or unmerged work)
+#   wt -h, --help                 show this help
 
 set -euo pipefail
 
-usage="usage: wt <name> [base] | wt --list | wt --merge <name> [--abort] | wt --delete <name> [--force]"
+usage="usage: wt <name> [base] | wt --list | wt --merge <name> [--abort] | wt --delete <name> [--all] [--force]"
 
 die() { printf 'wt: %s\n' "$*" >&2; exit 1; }
 
@@ -218,9 +202,12 @@ cmd_list() {
 	done < <(git -C "$mainroot" worktree list --porcelain)
 	emit
 
-	printf 'wt: %s\n' "$mainroot"
-	printf 'wt: target %s\n' "${target:-detached HEAD}"
-	printf 'wt: vs = level with target, +n ahead, -n behind, +a-b both\n\n'
+	local shown=$mainroot
+	case $shown in
+		"$HOME"/*) shown="~/${shown#"$HOME"/}" ;;
+		"$HOME") shown="~" ;;
+	esac
+	printf 'wt: %s (%s)\n\n' "$shown" "${target:-detached HEAD}"
 	if [ ${#rows[@]} -eq 0 ]; then
 		printf '  no worktrees; create one with: wt <name>\n'
 	else
@@ -229,10 +216,18 @@ cmd_list() {
 			IFS='|' read -r n b v s <<<"$row"
 			[ ${#n} -gt "$nw" ] && nw=${#n}
 		done
-		printf '  %-*s  %-24s  %-7s  %s\n' "$nw" name branch vs state
+		local bold="" reset=""
+		if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+			bold=$'\033[1m' reset=$'\033[0m'
+		fi
+		printf '%s%-*s%s  %s%-24s%s  %s%-7s%s  %s%s%s\n' \
+			"$bold" "$nw" name "$reset" \
+			"$bold" branch "$reset" \
+			"$bold" vs "$reset" \
+			"$bold" state "$reset"
 		for row in "${srt[@]}"; do
 			IFS='|' read -r n b v s <<<"$row"
-			printf '  %-*s  %-24s  %-7s  %s\n' "$nw" "$n" "${b:0:24}" "$v" "$s"
+			printf '%-*s  %-24s  %-7s  %s\n' "$nw" "$n" "${b:0:24}" "$v" "$s"
 		done
 	fi
 	[ "$others" = 0 ] || printf '\n  (%s other worktree(s) outside .worktrees: git worktree list)\n' "$others"
@@ -404,7 +399,7 @@ cmd_merge() {
 # ---------------------------------------------------------------- --delete ---
 
 cmd_delete() {
-	local name=$1 dir="$mainroot/.worktrees/$1" rd cur dirty backup target
+	local name=$1 dir="$mainroot/.worktrees/$1" rd cur dirty backup target merged=0
 
 	require_worktree "$dir" "$name"
 	rd=$(rebase_dir "$dir")
@@ -412,6 +407,16 @@ cmd_delete() {
 
 	cur=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
 	dirty=$(git -C "$dir" status --porcelain 2>/dev/null || true)
+
+	if [ "$opt_all" = 1 ] && [ -n "$cur" ]; then
+		target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+		if [ -n "$target" ] && git -C "$mainroot" merge-base --is-ancestor "$cur" "$target" 2>/dev/null; then
+			merged=1
+		fi
+		if [ "$merged" = 0 ] && [ "$opt_force" = 0 ]; then
+			die "branch $cur is not merged into ${target:-detached HEAD}; inspect it, or rerun with --force to delete it anyway"
+		fi
+	fi
 
 	if [ -n "$dirty" ]; then
 		if [ "$opt_force" = 0 ]; then
@@ -429,6 +434,23 @@ cmd_delete() {
 	printf 'wt: deleted %s\n' "$dir"
 
 	backup=$(git -C "$mainroot" rev-parse --verify -q "refs/wt-backup/$name" || true)
+	if [ "$opt_all" = 1 ]; then
+		if [ -z "$cur" ]; then
+			printf 'wt: it was on a detached HEAD; no branch removed\n'
+		elif [ "$merged" = 1 ]; then
+			git -C "$mainroot" branch -d "$cur" || die "could not delete branch $cur"
+			printf 'wt: deleted branch %s\n' "$cur"
+		else
+			git -C "$mainroot" branch -D "$cur" || die "could not delete branch $cur"
+			printf 'wt: deleted branch %s (unmerged, forced)\n' "$cur"
+		fi
+		if [ -n "$backup" ]; then
+			git -C "$mainroot" update-ref -d "refs/wt-backup/$name"
+			printf 'wt: deleted backup ref refs/wt-backup/%s\n' "$name"
+		fi
+		return 0
+	fi
+
 	if [ -z "$cur" ]; then
 		printf 'wt: it was on a detached HEAD; no branch removed\n'
 	else
@@ -506,14 +528,18 @@ cmd_enter() {
 # -------------------------------------------------------------------- main ---
 
 mode=enter
-case ${1:-} in
-	--list) mode=list; shift ;;
-	--merge) mode=merge; shift ;;
-	--delete) mode=delete; shift ;;
-	-h | --help) help; exit 0 ;;
-esac
+if [ $# -eq 0 ]; then
+	mode=list
+else
+	case $1 in
+		--list) mode=list; shift ;;
+		--merge) mode=merge; shift ;;
+		--delete) mode=delete; shift ;;
+		-h | --help) help; exit 0 ;;
+	esac
+fi
 
-opt_base=""; opt_abort=0; opt_force=0
+opt_base=""; opt_abort=0; opt_force=0; opt_all=0
 if [ "$mode" = list ]; then
 	[ $# -eq 0 ] || die "usage: wt --list"
 else
@@ -526,6 +552,7 @@ else
 	for a in "$@"; do
 		case "$mode:$a" in
 			merge:--abort) opt_abort=1 ;;
+			delete:--all) opt_all=1 ;;
 			delete:--force) opt_force=1 ;;
 			enter:--*) die "unknown option: $a" ;;
 			enter:*)
