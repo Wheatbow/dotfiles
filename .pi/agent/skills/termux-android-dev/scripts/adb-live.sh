@@ -5,7 +5,7 @@
 #   adb-live.sh                      reconnect to localhost:5055
 set -euo pipefail
 
-. "$(dirname "$0")/adb-lib.sh"
+. "$(dirname "$0")/common.sh"
 
 connect() {
   timeout 10 adb connect "$1" >/dev/null 2>&1 || true

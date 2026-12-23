@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # adb helpers. Sourced by the other scripts, not executed.
 
-ADB_ADDR_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/termux-adb-shell/addr"
+ADB_ADDR_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/termux-android-dev/addr"
 ADB_TCPIP_PORT=${ADB_TCPIP_PORT:-5055}
 
 saved_addr() { [ -f "$ADB_ADDR_FILE" ] && head -1 "$ADB_ADDR_FILE"; }
@@ -36,4 +36,22 @@ adb_sh() {
 
 no_device_hint() {
   echo "no adb device. After a reboot: WiFi on, Wireless debugging on, then scripts/adb-live.sh <port from that screen>." >&2
+}
+
+# A live target for one-shot adb commands, printing the serial to stdout.
+# Reconnects to localhost:5055 once (tcp/ip mode survives Termux restarts
+# and WiFi off); on failure prints the no-device hint to stderr and returns 1.
+ensure_device() {
+  local target
+  target=$(adb_target)
+  if [ -z "$target" ]; then
+    timeout 10 adb connect localhost:$ADB_TCPIP_PORT >/dev/null 2>&1 || true
+    target=$(adb_target)
+    [ -n "$target" ] && echo "reconnected via localhost:$ADB_TCPIP_PORT" >&2
+  fi
+  if [ -z "$target" ]; then
+    no_device_hint
+    return 1
+  fi
+  printf '%s' "$target"
 }

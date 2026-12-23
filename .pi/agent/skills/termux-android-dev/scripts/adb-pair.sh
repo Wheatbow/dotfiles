@@ -4,7 +4,7 @@
 #   adb-pair.sh <pair-port | host:port> <pairing-code>
 set -euo pipefail
 
-. "$(dirname "$0")/adb-lib.sh"
+. "$(dirname "$0")/common.sh"
 
 if [ $# -ne 2 ]; then
   echo "usage: adb-pair.sh <pair-port | host:port> <pairing-code>" >&2

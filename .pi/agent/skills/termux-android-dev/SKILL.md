@@ -1,20 +1,44 @@
 ---
 name: termux-android-dev
-description: Develop Android apps on Termux (aarch64) — Gradle/AGP setup, the aapt2 and NDK traps, keystore signing, installing APKs, and running automated UI tests. Use when working with the Android SDK, Gradle, aapt2, NDK, apksigner, APK builds or installs, or instrumented/uiautomator/UI tests.
+description: Use adb shell access on this Android phone from Termux and develop Android apps on it — fix an empty, offline, or unauthorized `adb devices` (pairing, the per-boot wireless-debugging port, tcp/ip mode that survives WiFi off), run on-device commands (pm install, pm grant, am start, input, logcat, dumpsys, settings put, appops, screenshots), and build/sign/install/UI-test APKs (Gradle/AGP, aapt2, NDK, apksigner, instrumented/uiautomator tests). Load this before concluding the device has no shell access or guessing adb/Android build workarounds.
 ---
 
 # Android development on Termux
 
-aarch64. `$ANDROID_HOME` holds the SDK. `aapt2`, `apksigner`, `zip`, `keytool`, `clang`, `cmake`, `ninja` come from pkg; Gradle is only the project's `./gradlew`. No root.
+aarch64, no root, no Shizuku. `$ANDROID_HOME` holds the SDK. `aapt2`, `apksigner`, `zip`, `keytool`, `clang`, `cmake`, `ninja` come from pkg; Gradle is only the project's `./gradlew`.
 
-## Traps
+All `scripts/...` paths below are relative to this skill directory.
+
+## adb shell access
+
+adb against the device's own adbd is the only route to shell uid. Wireless debugging needs WiFi and dies with it; `adb tcpip` mode does not.
+
+### Per boot — needs the user
+
+1. WiFi on, Developer options → Wireless debugging on.
+2. Ask for the port shown there. It changes every boot and is **not** the pairing dialog's port.
+3. `scripts/adb-live.sh <port>` — switches adbd to tcp/ip on 5055 (not 5555: adb treats that as an emulator console port and reports the device as `emulator-5554`).
+
+Afterwards `scripts/adb-live.sh` alone reconnects, with WiFi off, until the next reboot. If Termux is restarted, the local adb server dies but the device keeps listening, so plain `adb connect localhost:5055` is enough — no port or pairing needed.
+
+### Pairing — needs the user
+
+`scripts/adb-pair.sh <pair-port | host:port> <code>`, once per device. Re-pair when `adb devices` shows `unauthorized` or after `adb keygen ~/.android/adbkey`. The dialog closes after ~2 minutes, so run the command the moment the user opens it.
+
+### Running adb by hand
+
+Always pass `-s <serial>`: a single stale `offline` entry makes a bare `adb shell` fail with "more than one device".
+
+## Building the app
+
+### Traps
 
 - The SDK's `aapt2`, `split-select`, and CMake are x86-64 and cannot exec — use the pkg builds.
 - Gradle needs, in `$GRADLE_USER_HOME/gradle.properties`:
   `android.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2`
 - NDK: set `android.ndkVersion` to the revision symlinked in `$ANDROID_HOME/ndk`, never `ndk.dir`.
 
-## Signing
+### Signing
 
 Debug keystore, once:
 
@@ -26,16 +50,6 @@ keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android \
 
 `apksigner verify --print-certs app.apk` checks a build.
 
-## Install
+### Install
 
 `scripts/install-apk.sh app.apk` runs `adb install -r`.
-
-## UI testing
-
-Anything that drives the screen takes the device away from the user. Finish with:
-
-```bash
-scripts/handback.sh [-w] <pkg>
-```
-
-It force-stops the package and brings Termux to the front — the returning Termux screen is itself the signal that the device is free. It is silent on success and exits non-zero if Termux never came to the foreground. On a failing test, capture `adb logcat -d`, `adb exec-out uiautomator dump /dev/tty`, or `adb exec-out screencap -p > shot.png` first: force-stop destroys the process state.
