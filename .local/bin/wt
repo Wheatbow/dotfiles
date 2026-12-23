@@ -4,7 +4,11 @@
 #   wt <name> [base]              create or re-enter .worktrees/<name> on
 #                                 agent/<name> from <base> (default: main)
 #   wt --list                     list worktrees (default with no arguments)
-#   wt --merge <name> [--abort]   rebase, sign, and land agent/<name>;
+#   wt --review <name>            review agent/<name> in pi/revdiff;
+#                                 does not sign or land
+#   wt --diff <name>              show agent/<name>'s changes in revdiff
+#   wt --merge <name> [--abort] [--yes]  rebase, sign, and land agent/<name>;
+#                                 --yes skips the merge confirmation;
 #                                 --abort discards a stopped rebase
 #   wt --delete <name> [--all] [--force]  remove the worktree, keeping its branch
 #                                 (--all also deletes branch and backup;
@@ -13,7 +17,7 @@
 
 set -euo pipefail
 
-usage="usage: wt <name> [base] | wt --list | wt --merge <name> [--abort] | wt --delete <name> [--all] [--force]"
+usage="usage: wt <name> [base] | wt --list | wt --review <name> | wt --diff <name> | wt --merge <name> [--abort] [--yes] | wt --delete <name> [--all] [--force]"
 
 die() { printf 'wt: %s\n' "$*" >&2; exit 1; }
 
@@ -50,7 +54,7 @@ require_worktree() {
 }
 
 need_tty() {
-	[ -t 0 ] || die "not a terminal: this command shows what it will sign and asks first"
+	[ -t 0 ] || die "not a terminal: this command is interactive"
 }
 
 # Report a stopped rebase and how to get out of it.
@@ -83,23 +87,49 @@ check_trailers() { # $1 dir, $2 range, $3 base to rebase onto
 	}
 }
 
-# The human pass: what will be signed, then a confirmation.
-review() { # $1 dir, $2 target, $3 branch
-	local d=$1 t=$2 b=$3 a
-	printf '\nwt: commits to sign:\n'
-	git -C "$d" log --format='  %h %s' "$t..$b"
-	printf '\nwt: diffstat (%s...%s):\n' "$t" "$b"
-	git -C "$d" diff --stat "$t...$b" | sed 's/^/  /'
+# Stamp accepted commits with the reviewer's identity (the same user.name /
+# user.email the commits were authored under) and re-sign them. Replaying the
+# already-rebased range cannot conflict; abort leaves the signed series intact.
+add_reviewed_by() { # $1 dir, $2 target
+	local d=$1 t=$2 id_name id_email
+	id_name=$(git -C "$d" config user.name || true)
+	id_email=$(git -C "$d" config user.email || true)
+	[ -n "$id_name" ] && [ -n "$id_email" ] \
+		|| die "user.name and user.email are needed for the Reviewed-by trailer"
+	printf 'wt: adding Reviewed-by: %s <%s>\n' "$id_name" "$id_email"
+	if ! WT_REVIEWED_BY="$id_name <$id_email>" git -C "$d" -c core.hooksPath= \
+		rebase -S --force-rebase \
+		--exec 'git -c core.hooksPath= -c trailer.ifExists=replace commit -S --no-edit --amend --trailer "Reviewed-by: $WT_REVIEWED_BY"' \
+		"$t"; then
+		git -C "$d" rebase --abort 2>/dev/null || true
+		die "could not add the Reviewed-by trailer; signed commits kept on $d, not merged"
+	fi
+}
+
+# Show the changes in standalone revdiff.
+show_diff() { # $1 dir, $2 target, $3 branch
+	local d=$1 t=$2 b=$3
 	need_tty
-	while :; do
-		printf '\n[v]iew full diff  [y]es sign and merge  [n]o  > '
-		read -r a || die "no input"
-		case $a in
-			v | V) git --no-pager -C "$d" diff "$t...$b" | ${PAGER:-less -R} ;;
-			y | Y) return 0 ;;
-			n | N) printf 'wt: nothing signed, branch untouched\n'; exit 1 ;;
-		esac
-	done
+	if command -v revdiff >/dev/null 2>&1; then
+		( cd "$d" && revdiff "$t...$b" ) || true
+	else
+		git --no-pager -C "$d" diff "$t...$b" | ${PAGER:-less -R}
+	fi
+}
+
+# Review in pi so annotations reach the agent and it can fix them; --review.
+review_in_pi() { # $1 dir, $2 target, $3 branch, $4 worktree name
+	local d=$1 t=$2 b=$3 n=$4
+	need_tty
+	if command -v pi >/dev/null 2>&1; then
+		printf 'wt: opening pi in %s; quit pi to return\n' "$d"
+		( cd "$d" && WT_TASK="$n" pi "/skill:revdiff $t...$b" ) || true
+	elif command -v revdiff >/dev/null 2>&1; then
+		printf 'wt: pi not found; opening revdiff\n' >&2
+		show_diff "$d" "$t" "$b"
+	else
+		die "neither pi nor revdiff is installed"
+	fi
 }
 
 # Our prepare-commit-msg hook and the per-worktree hooksPath that selects it;
@@ -277,6 +307,82 @@ signing_agent() { # $1 worktree whose config supplies the signing key
 	ssh-add "$priv" || { agent_cleanup; die "could not load $priv into the temporary agent"; }
 }
 
+# ---------------------------------------------------------------- --review ---
+
+cmd_review() {
+	local name=$1 dir="$mainroot/.worktrees/$1" rd cur target
+
+	require_worktree "$dir" "$name"
+	rd=$(rebase_dir "$dir")
+	[ -z "$rd" ] || die "a rebase is in progress in $dir; finish it, or run: wt --merge $name --abort"
+
+	target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+	[ -n "$target" ] || die "the main checkout ($mainroot) is on a detached HEAD; check out the branch to land into"
+	case $target in agent/*) die "refusing to review against an agent branch ($target)" ;; esac
+
+	cur=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
+	[ -n "$cur" ] || die "$dir is on a detached HEAD; check out an agent branch there"
+	case $cur in agent/*) ;; *) die "$dir is on '$cur', not an agent branch" ;; esac
+
+	[ -z "$(git -C "$dir" status --porcelain 2>/dev/null)" ] \
+		|| die "$dir has uncommitted changes; commit or discard them first"
+
+	printf 'wt: reviewing %s against %s  (%s)\n' "$cur" "$target" "$dir"
+	printf 'wt: commits:\n'
+	git -C "$dir" log --format='  %h %s' "$target..$cur"
+	review_in_pi "$dir" "$target" "$cur" "$name"
+	printf 'wt: review closed; land it with: wt --merge %s\n' "$name"
+}
+
+# ------------------------------------------------------------------ --diff ---
+
+cmd_diff() {
+	local name=$1 dir="$mainroot/.worktrees/$1" rd cur target
+
+	require_worktree "$dir" "$name"
+	rd=$(rebase_dir "$dir")
+	[ -z "$rd" ] || die "a rebase is in progress in $dir; finish it, or run: wt --merge $name --abort"
+
+	target=$(git -C "$mainroot" symbolic-ref --short -q HEAD || true)
+	[ -n "$target" ] || die "the main checkout ($mainroot) is on a detached HEAD; check out the branch to diff against"
+	case $target in agent/*) die "refusing to diff against an agent branch ($target)" ;; esac
+
+	cur=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
+	[ -n "$cur" ] || die "$dir is on a detached HEAD; check out an agent branch there"
+	case $cur in agent/*) ;; *) die "$dir is on '$cur', not an agent branch" ;; esac
+
+	printf 'wt: diff %s...%s  (%s)\n' "$target" "$cur" "$dir"
+	show_diff "$dir" "$target" "$cur"
+}
+
+# Show what will land and confirm before any rewrite; --yes skips the prompt.
+confirm_merge() { # $1 dir, $2 target, $3 branch
+	local d=$1 t=$2 b=$3 a n
+	printf '\nwt: commits to merge:\n'
+	git -C "$d" log --format='  %h %s' "$t..$b"
+	printf '\nwt: diffstat (%s...%s):\n' "$t" "$b"
+	git -C "$d" diff --stat "$t...$b" | sed 's/^/  /'
+	[ "$opt_yes" = 0 ] || return 0
+	[ -t 0 ] || die "not a terminal; rerun with --yes to merge without confirmation"
+	n=$(git -C "$d" rev-list --count "$t..$b")
+	while :; do
+		printf '\nwt: merge %s commit(s) from %s into %s? [y/N] > ' "$n" "$b" "$t"
+		read -r a || {
+			printf '\n'
+			printf 'wt: not merged; branch untouched\n'
+			exit 1
+		}
+		case $a in
+			y | Y | yes | YES) return 0 ;;
+			"" | n | N | no | NO)
+				printf 'wt: not merged; branch untouched\n'
+				exit 1
+				;;
+			*) printf 'wt: please answer y or n\n' ;;
+		esac
+	done
+}
+
 # ----------------------------------------------------------------- --merge ---
 
 cmd_merge() {
@@ -332,11 +438,11 @@ cmd_merge() {
 			|| die "$dir has uncommitted changes; commit or discard them first"
 		check_trailers "$dir" "$target..$cur" "$target" || exit 1
 
+		confirm_merge "$dir" "$target" "$cur"
+
 		oldtip=$(git -C "$dir" rev-parse "$cur")
 		git -C "$mainroot" update-ref "refs/wt-backup/$name" "$oldtip"
 		printf 'wt: backup of %s at refs/wt-backup/%s\n' "${oldtip:0:10}" "$name"
-
-		review "$dir" "$target" "$cur"
 
 		signing_agent "$dir"
 		if ! git -C "$dir" -c core.hooksPath= rebase -S --force-rebase "$target"; then
@@ -382,6 +488,8 @@ cmd_merge() {
 		printf 'wt: nothing to land, %s has no commits beyond %s\n' "$cur" "$target"
 		return 0
 	fi
+
+	add_reviewed_by "$dir" "$target"
 
 	# The merge is atomic: a pointer move or a refusal, never a half-merge.
 	if ! git -C "$mainroot" merge --ff-only "$cur"; then
@@ -533,13 +641,15 @@ if [ $# -eq 0 ]; then
 else
 	case $1 in
 		--list) mode=list; shift ;;
+		--review) mode=review; shift ;;
+		--diff) mode=diff; shift ;;
 		--merge) mode=merge; shift ;;
 		--delete) mode=delete; shift ;;
 		-h | --help) help; exit 0 ;;
 	esac
 fi
 
-opt_base=""; opt_abort=0; opt_force=0; opt_all=0
+opt_base=""; opt_abort=0; opt_force=0; opt_all=0; opt_yes=0
 if [ "$mode" = list ]; then
 	[ $# -eq 0 ] || die "usage: wt --list"
 else
@@ -552,6 +662,7 @@ else
 	for a in "$@"; do
 		case "$mode:$a" in
 			merge:--abort) opt_abort=1 ;;
+			merge:--yes | merge:-y) opt_yes=1 ;;
 			delete:--all) opt_all=1 ;;
 			delete:--force) opt_force=1 ;;
 			enter:--*) die "unknown option: $a" ;;
@@ -570,6 +681,8 @@ mainroot=$(cd "$(dirname "$common")" && pwd -P)
 
 case $mode in
 	list) cmd_list ;;
+	review) cmd_review "$name" ;;
+	diff) cmd_diff "$name" ;;
 	merge) cmd_merge "$name" ;;
 	delete) cmd_delete "$name" ;;
 	enter) cmd_enter "$name" ;;
