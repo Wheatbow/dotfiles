@@ -5,7 +5,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-export default function wt(pi: ExtensionAPI) {
+export default function worktree(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const task = process.env.WT_TASK;
     if (!task) return;
@@ -18,7 +18,7 @@ export default function wt(pi: ExtensionAPI) {
     const rest = ctx.cwd.slice(at + marker.length);
     if (rest !== "" && !rest.startsWith("/")) return;
 
-    event.systemPromptOptions.sections["wt"] =
+    event.systemPromptOptions.sections["worktree"] =
       `You are in the task worktree for "${task}" (branch agent/${task}), a scratch checkout.\n` +
       `\n` +
       `- Work only inside it. Never modify, commit to, or run git commands against the main checkout or\n` +

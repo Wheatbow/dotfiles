@@ -12,7 +12,6 @@
     "mistral/mistral-5-flash"
   ],
   "packages": [
-    "npm:pi-system-prompt",
     "https://github.com/umputun/revdiff"
   ],
   "enableInstallTelemetry": false,
